@@ -18,8 +18,9 @@
   .wrong { border-color: #c33; background: #c3333333; }
   #pageBox { overflow-x: auto; background: #fff; }
   canvas { display: block; width: 100%; }
-  #pageBox.zoom canvas { width: 160%; }
-  nav { position: fixed; bottom: 0; left: 0; right: 0; display: flex; gap: 8px; justify-content: space-between;
+  .row { display: flex; gap: 8px; align-items: stretch; margin: 10px 0; }
+  .row .wide { margin: 0; flex: 1; }
+  nav { position: fixed; bottom: 0; left: 0; right: 0; display: flex; gap: 6px; justify-content: space-between;
         padding: 10px 12px calc(10px + env(safe-area-inset-bottom)); background: Canvas; border-top: 1px solid #8884; }
   [hidden] { display: none !important; }
 </style>
@@ -32,13 +33,14 @@
     <button id="prev" aria-label="Previous page">‹</button>
     <button id="pageNo" aria-label="Go to page"></button>
     <button id="next" aria-label="Next page">›</button>
-    <button id="zoom">Zoom</button>
+    <button id="zoomOut" aria-label="Zoom out">−</button>
+    <button id="zoomIn" aria-label="Zoom in">+</button>
   </nav>
 </div>
 <main id="quiz" hidden></main>
 <script type="module">
 import * as pdfjs from './vendor/pdf.min.mjs';
-import { shuffle, sectionAt, dueSection, buildQuiz, mergeSections } from './logic.js';
+import { shuffle, sectionAt, dueSections, buildQuiz, mergeSections } from './logic.js';
 pdfjs.GlobalWorkerOptions.workerSrc = './vendor/pdf.worker.min.mjs';
 
 const $ = id => document.getElementById(id);
@@ -61,7 +63,7 @@ const idb = async (mode, fn) => {
   });
 };
 
-const state = { page: 1, finished: [], lastReview: null, attempts: [], sections: [],
+const state = { page: 1, finished: [], reviewed: [], zoom: 100, lastReview: null, attempts: [], sections: [],
                 ...JSON.parse(localStorage.getItem('bookread') || '{}') };
 const save = () => localStorage.setItem('bookread', JSON.stringify(state));
 let doc;
@@ -94,15 +96,17 @@ function home() {
   show('home');
   const h = $('home');
   h.replaceChildren(el('h1', {}, 'Bookread'));
-  const due = dueSection(state, today());
+  const due = dueSections(state, today());
   if (doc) {
-    h.append(el('button', { className: 'wide primary', onclick: () => due ? quiz(due, openReader) : openReader() },
-      due ? 'Recall quiz, then continue' : `Continue, page ${state.page}`));
+    h.append(el('button', { className: 'wide primary', onclick: () => due.length ? quiz(due, openReader, true) : openReader() },
+      due.length ? 'Recall quiz, then continue' : `Continue, page ${state.page}`));
     h.append(el('h3', {}, 'Sections'));
     for (const s of state.sections) {
       const done = state.finished.includes(s.id);
-      h.append(el('button', { className: 'wide', onclick: () => { state.page = s.start; save(); openReader(); } },
-        `${done ? '✓ ' : ''}${s.title} (p. ${s.start}–${s.end})`));
+      h.append(el('div', { className: 'row' },
+        el('button', { className: 'wide', onclick: () => { state.page = s.start; save(); openReader(); } },
+          `${done ? '✓ ' : ''}${s.title} (p. ${s.start}–${s.end})`),
+        el('button', { onclick: () => quiz([s.id], home) }, 'Quiz')));
     }
     if (state.attempts.length) {
       const ok = state.attempts.filter(a => a.ok).length;
@@ -118,7 +122,7 @@ async function render() {
   const page = await doc.getPage(state.page);
   const base = page.getViewport({ scale: 1 });
   const crop = 0.08; // trim side margins so text is bigger on a phone
-  const scale = Math.min(3, devicePixelRatio) * 1.6 * $('pageBox').clientWidth / (base.width * (1 - 2 * crop));
+  const scale = Math.min(3, devicePixelRatio) * 1.8 * $('pageBox').clientWidth / (base.width * (1 - 2 * crop));
   const viewport = page.getViewport({ scale: scale / 1.2, offsetX: -base.width * crop * scale / 1.2 });
   const canvas = $('canvas');
   task?.cancel();
@@ -146,18 +150,19 @@ async function turn(d) {
   await render();
 }
 
-function quiz(sectionId, after) {
-  const questions = buildQuiz(state.sections, sectionId, state.attempts);
+// daily = the recall quiz; a section's Quiz button is just practice.
+function quiz(ids, after, daily) {
+  const questions = buildQuiz(state.sections, ids, state.attempts);
   let i = 0, score = 0;
   const box = $('quiz');
   show('quiz');
   const next = () => {
     scrollTo(0, 0);
     if (i === questions.length) {
-      state.lastReview = today();
+      if (daily) { state.lastReview = today(); state.reviewed.push(...ids); }
       save();
       box.replaceChildren(el('h2', {}, `${score} / ${questions.length}`),
-        el('button', { className: 'wide primary', onclick: after }, 'Continue reading'));
+        el('button', { className: 'wide primary', onclick: after }, daily ? 'Continue reading' : 'Done'));
       return;
     }
     const q = questions[i];
@@ -184,7 +189,16 @@ function quiz(sectionId, after) {
 $('back').onclick = home;
 $('prev').onclick = () => turn(-1);
 $('next').onclick = () => turn(1);
-$('zoom').onclick = () => $('pageBox').classList.toggle('zoom');
+const setZoom = z => {
+  state.zoom = Math.min(250, Math.max(100, z));
+  $('canvas').style.width = state.zoom + '%';
+  $('zoomOut').disabled = state.zoom === 100;
+  $('zoomIn').disabled = state.zoom === 250;
+  save();
+};
+$('zoomOut').onclick = () => setZoom(state.zoom - 25);
+$('zoomIn').onclick = () => setZoom(state.zoom + 25);
+setZoom(state.zoom);
 $('pageNo').onclick = () => {
   const n = parseInt(prompt(`Go to page (1–${doc.numPages})`), 10);
   if (n) { state.page = Math.min(doc.numPages, Math.max(1, n)); save(); render(); }
