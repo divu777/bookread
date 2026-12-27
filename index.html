@@ -1,0 +1,199 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Bookread</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icon.png">
+<style>
+  :root { color-scheme: light dark; --accent: #a43e28; }
+  body { margin: 0; font: 17px/1.45 -apple-system, sans-serif;
+         padding: env(safe-area-inset-top) 0 calc(80px + env(safe-area-inset-bottom)); }
+  main { padding: 16px; }
+  button, .file { font: inherit; padding: 12px 16px; border-radius: 10px; border: 1px solid #8886; background: #8881; color: inherit; }
+  button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+  .wide { display: block; width: 100%; box-sizing: border-box; margin: 10px 0; text-align: left; }
+  .right { border-color: #2a8a3e; background: #2a8a3e33; }
+  .wrong { border-color: #c33; background: #c3333333; }
+  #pageBox { overflow-x: auto; background: #fff; }
+  canvas { display: block; width: 100%; }
+  #pageBox.zoom canvas { width: 160%; }
+  nav { position: fixed; bottom: 0; left: 0; right: 0; display: flex; gap: 8px; justify-content: space-between;
+        padding: 10px 12px calc(10px + env(safe-area-inset-bottom)); background: Canvas; border-top: 1px solid #8884; }
+  [hidden] { display: none !important; }
+</style>
+<body>
+<main id="home"></main>
+<div id="reader" hidden>
+  <div id="pageBox"><canvas id="canvas"></canvas></div>
+  <nav>
+    <button id="back">Home</button>
+    <button id="prev" aria-label="Previous page">‹</button>
+    <button id="pageNo" aria-label="Go to page"></button>
+    <button id="next" aria-label="Next page">›</button>
+    <button id="zoom">Zoom</button>
+  </nav>
+</div>
+<main id="quiz" hidden></main>
+<script type="module">
+import * as pdfjs from './vendor/pdf.min.mjs';
+import { shuffle, sectionAt, dueSection, buildQuiz, mergeSections } from './logic.js';
+pdfjs.GlobalWorkerOptions.workerSrc = './vendor/pdf.worker.min.mjs';
+
+const $ = id => document.getElementById(id);
+const el = (tag, props = {}, ...kids) => { const n = Object.assign(document.createElement(tag), props); n.append(...kids); return n; };
+const today = () => new Date().toDateString();
+
+// The PDF is big, so it lives in IndexedDB; progress is small, so localStorage.
+const db = new Promise((ok, no) => {
+  const r = indexedDB.open('bookread', 1);
+  r.onupgradeneeded = () => r.result.createObjectStore('files');
+  r.onsuccess = () => ok(r.result);
+  r.onerror = () => no(r.error);
+});
+const idb = async (mode, fn) => {
+  const d = await db;
+  return new Promise((ok, no) => {
+    const t = d.transaction('files', mode), r = fn(t.objectStore('files'));
+    t.oncomplete = () => ok(r.result);
+    t.onerror = t.onabort = () => no(t.error);
+  });
+};
+
+const state = { page: 1, finished: [], lastReview: null, attempts: [], sections: [],
+                ...JSON.parse(localStorage.getItem('bookread') || '{}') };
+const save = () => localStorage.setItem('bookread', JSON.stringify(state));
+let doc;
+
+const show = id => { for (const v of ['home', 'reader', 'quiz']) $(v).hidden = v !== id; scrollTo(0, 0); };
+
+async function loadDoc() {
+  const file = await idb('readonly', s => s.get('pdf'));
+  if (file) doc = await pdfjs.getDocument({ data: new Uint8Array(await file.arrayBuffer()) }).promise;
+}
+
+function filePicker(label, accept, onFile) {
+  const input = el('input', { type: 'file', accept, hidden: true, id: label.includes('PDF') ? 'pdfInput' : 'packInput' });
+  input.onchange = async () => {
+    try { await onFile(input.files[0]); } catch (e) { alert('Import failed: ' + e.message); }
+    home();
+  };
+  return el('label', { className: 'file wide' }, label, input);
+}
+
+const importPdf = async file => { await idb('readwrite', s => s.put(file, 'pdf')); state.page = 1; save(); await loadDoc(); };
+const importPack = async file => {
+  const pack = JSON.parse(await file.text());
+  if (!pack.sections?.every(s => s.id && s.start && s.end && s.questions?.length)) throw new Error('not a quiz pack');
+  state.sections = mergeSections(state.sections, pack.sections);
+  save();
+};
+
+function home() {
+  show('home');
+  const h = $('home');
+  h.replaceChildren(el('h1', {}, 'Bookread'));
+  const due = dueSection(state, today());
+  if (doc) {
+    h.append(el('button', { className: 'wide primary', onclick: () => due ? quiz(due, openReader) : openReader() },
+      due ? 'Recall quiz, then continue' : `Continue, page ${state.page}`));
+    h.append(el('h3', {}, 'Sections'));
+    for (const s of state.sections) {
+      const done = state.finished.includes(s.id);
+      h.append(el('button', { className: 'wide', onclick: () => { state.page = s.start; save(); openReader(); } },
+        `${done ? '✓ ' : ''}${s.title} (p. ${s.start}–${s.end})`));
+    }
+    if (state.attempts.length) {
+      const ok = state.attempts.filter(a => a.ok).length;
+      h.append(el('p', {}, `${ok} of ${state.attempts.length} answers correct so far.`));
+    }
+  } else h.append(el('p', {}, 'Import your book PDF and a quiz file to start. Both stay on this phone.'));
+  h.append(filePicker('Import book PDF', 'application/pdf', importPdf),
+           filePicker('Import quiz file', 'application/json,.json', importPack));
+}
+
+let task;
+async function render() {
+  const page = await doc.getPage(state.page);
+  const base = page.getViewport({ scale: 1 });
+  const crop = 0.08; // trim side margins so text is bigger on a phone
+  const scale = Math.min(3, devicePixelRatio) * 1.6 * $('pageBox').clientWidth / (base.width * (1 - 2 * crop));
+  const viewport = page.getViewport({ scale: scale / 1.2, offsetX: -base.width * crop * scale / 1.2 });
+  const canvas = $('canvas');
+  task?.cancel();
+  canvas.width = viewport.width * (1 - 2 * crop);
+  canvas.height = viewport.height;
+  task = page.render({ canvasContext: canvas.getContext('2d'), viewport });
+  await task.promise.catch(e => { if (e.name !== 'RenderingCancelledException') throw e; });
+  $('pageNo').textContent = state.page;
+  const s = sectionAt(state.sections, state.page);
+  const atEnd = s && state.page === s.end && !state.finished.includes(s.id);
+  $('next').textContent = atEnd ? 'Done ✓' : '›';
+}
+
+async function openReader() { show('reader'); await render(); }
+
+async function turn(d) {
+  const s = sectionAt(state.sections, state.page);
+  if (d > 0 && s && state.page === s.end && !state.finished.includes(s.id)) {
+    state.finished.push(s.id);
+    state.lastReview = today(); // finished today, so first recall is tomorrow
+  }
+  state.page = Math.min(doc.numPages, Math.max(1, state.page + d));
+  save();
+  scrollTo(0, 0);
+  await render();
+}
+
+function quiz(sectionId, after) {
+  const questions = buildQuiz(state.sections, sectionId, state.attempts);
+  let i = 0, score = 0;
+  const box = $('quiz');
+  show('quiz');
+  const next = () => {
+    scrollTo(0, 0);
+    if (i === questions.length) {
+      state.lastReview = today();
+      save();
+      box.replaceChildren(el('h2', {}, `${score} / ${questions.length}`),
+        el('button', { className: 'wide primary', onclick: after }, 'Continue reading'));
+      return;
+    }
+    const q = questions[i];
+    const why = el('p', { hidden: true }, q.why);
+    const go = el('button', { className: 'wide primary', hidden: true, onclick: () => { i++; next(); } }, 'Next');
+    const buttons = shuffle(q.options.map((text, k) => ({ text, ok: k === 0 }))).map(o => {
+      const b = el('button', { className: 'wide' }, o.text);
+      b.dataset.ok = o.ok;
+      b.onclick = () => {
+        for (const x of buttons) { x.disabled = true; if (x.dataset.ok === 'true') x.classList.add('right'); }
+        if (o.ok) score++; else b.classList.add('wrong');
+        state.attempts.push({ q: q.id, ok: o.ok, at: Date.now() });
+        save();
+        why.hidden = go.hidden = false;
+      };
+      return b;
+    });
+    box.replaceChildren(el('p', {}, `Question ${i + 1} of ${questions.length}`), el('h3', {}, q.q), ...buttons, why, go,
+      el('button', { onclick: home }, 'Stop'));
+  };
+  next();
+}
+
+$('back').onclick = home;
+$('prev').onclick = () => turn(-1);
+$('next').onclick = () => turn(1);
+$('zoom').onclick = () => $('pageBox').classList.toggle('zoom');
+$('pageNo').onclick = () => {
+  const n = parseInt(prompt(`Go to page (1–${doc.numPages})`), 10);
+  if (n) { state.page = Math.min(doc.numPages, Math.max(1, n)); save(); render(); }
+};
+
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js');
+navigator.storage?.persist?.();
+await loadDoc().catch(e => alert('Could not open saved book: ' + e.message));
+home();
+</script>
+</body>
+</html>
